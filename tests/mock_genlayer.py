@@ -15,6 +15,8 @@ class Return:
 
 def load(filename):
     gl = types.SimpleNamespace()
+    gl.registry_target = None
+    gl.contract_interface = lambda cls: lambda address: types.SimpleNamespace(view=lambda: gl.registry_target)
     gl.Contract = object
     gl.public = types.SimpleNamespace(view=lambda f: f, write=lambda f: f)
     gl.message = types.SimpleNamespace(sender_address=Address("0x"+"1"*40))
@@ -34,10 +36,11 @@ def load(filename):
     spec.loader.exec_module(subject)
     return subject, gl
 
-def instance(cls):
-    obj = cls()
+def instance(cls, *args):
+    obj = cls(*args)
     for name in cls.__annotations__:
-        setattr(obj, name, {})
+        if not hasattr(obj, name):
+            setattr(obj, name, {})
     return obj
 
 def answers(gl, *items):
