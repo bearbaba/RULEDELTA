@@ -80,7 +80,6 @@ class PolicyRegressionRegistry(gl.Contract):
     policies: TreeMap[str, str]
     proposals: TreeMap[str, str]
     reports: TreeMap[str, str]
-    versions: TreeMap[str, str]
 
     def __init__(self):
         pass
@@ -103,10 +102,6 @@ class PolicyRegressionRegistry(gl.Contract):
     def get_report(self, proposal_id: str) -> str:
         return self.reports.get(proposal_id, "{}")
 
-    @gl.public.view
-    def get_version(self, policy_id: str, revision: u32) -> str:
-        return self.versions.get(policy_id + ":" + str(int(revision)), "{}")
-
     def _owned(self, policy_id):
         state = json.loads(self.policies.get(policy_id, "{}"))
         if state.get("owner") != gl.message.sender_address.as_hex.lower():
@@ -121,45 +116,43 @@ class PolicyRegressionRegistry(gl.Contract):
             raise Exception("policy already exists")
         text = policy_text(baseline)
         suite = validate_suite(suite_json)
-        state = {"policy_id": key, "owner": owner, "name": name, "revision": 0,
-                 "active_policy": text, "policy_hash": digest(text),
+        state = {"policy_id": key, "owner": owner, "name": name,
+                 "genesis_policy": text, "genesis_hash": digest(text),
                  "suite": suite, "suite_hash": digest(suite)}
         self.policies[key] = encode(state)
-        self.versions[key + ":0"] = encode({"revision": 0, "policy": text,
-                                             "policy_hash": state["policy_hash"], "report_hash": ""})
-
     @gl.public.view
-    def get_proposal_id(self, policy_id: str, revision: u32, candidate: str) -> str:
-        return digest(["ruledelta:v1:proposal", policy_id, int(revision), digest(policy_text(candidate))])
+    def get_proposal_id(self, policy_id: str, revision: u32, baseline: str, candidate: str) -> str:
+        return digest(["ruledelta:v1:proposal", policy_id, int(revision),
+                       digest(policy_text(baseline)), digest(policy_text(candidate))])
 
     @gl.public.write
-    def propose(self, policy_id: str, expected_revision: u32, candidate: str) -> None:
+    def propose(self, policy_id: str, expected_revision: u32, baseline: str, candidate: str) -> None:
         state = self._owned(policy_id)
         revision = int(expected_revision)
-        if revision != state["revision"]:
-            raise Exception("stale active revision")
+        base = policy_text(baseline)
         text = policy_text(candidate)
-        if digest(text) == state["policy_hash"]:
+        if revision == 0 and digest(base) != state["genesis_hash"]:
+            raise Exception("genesis baseline mismatch")
+        if digest(base) == digest(text):
             raise Exception("identical policy")
-        key = self.get_proposal_id(policy_id, expected_revision, text)
+        key = self.get_proposal_id(policy_id, expected_revision, base, text)
         if key in self.proposals:
             raise Exception("proposal already exists")
         record = {"proposal_id": key, "policy_id": policy_id, "base_revision": revision,
-                  "baseline_hash": state["policy_hash"], "suite_hash": state["suite_hash"],
+                  "baseline": base, "baseline_hash": digest(base), "suite_hash": state["suite_hash"],
                   "candidate": text, "candidate_hash": digest(text), "status": "PROPOSED"}
         self.proposals[key] = encode(record)
 
-    def _current(self, proposal_id):
+    def _proposal(self, proposal_id):
         proposal = json.loads(self.proposals.get(proposal_id, "{}"))
         state = self._owned(proposal.get("policy_id", ""))
-        if (proposal["base_revision"] != state["revision"] or proposal["baseline_hash"] != state["policy_hash"]
-                or proposal["suite_hash"] != state["suite_hash"]):
-            raise Exception("stale proposal")
+        if proposal["suite_hash"] != state["suite_hash"]:
+            raise Exception("suite mismatch")
         return state, proposal
 
     @gl.public.write
     def assess(self, proposal_id: str) -> None:
-        state, proposal = self._current(proposal_id)
+        state, proposal = self._proposal(proposal_id)
         if proposal["status"] != "PROPOSED":
             raise Exception("proposal already assessed")
         suite = state["suite"]
@@ -184,7 +177,7 @@ class PolicyRegressionRegistry(gl.Contract):
 
         def evaluate():
             # Separate calls avoid telling the model how the baseline should compare.
-            return {"baseline": evaluate_policy(state["active_policy"]),
+            return {"baseline": evaluate_policy(proposal["baseline"]),
                     "candidate": evaluate_policy(proposal["candidate"])}
 
         def valid(value):
@@ -203,7 +196,7 @@ class PolicyRegressionRegistry(gl.Contract):
         if not valid(answer):
             raise Exception("invalid consensus response")
         result = classify(suite, answer["baseline"], answer["candidate"])
-        report = {"version": "ruledelta-v1", "proposal_id": proposal_id,
+        report = {"version": "ruledelta-registry-v1", "proposal_id": proposal_id,
                   "policy_id": proposal["policy_id"], "base_revision": proposal["base_revision"],
                   "baseline_hash": proposal["baseline_hash"], "candidate_hash": proposal["candidate_hash"],
                   "suite_hash": proposal["suite_hash"], "status": result["status"], "rows": result["rows"]}
@@ -212,29 +205,6 @@ class PolicyRegressionRegistry(gl.Contract):
         proposal["status"] = report["status"]
         self.proposals[proposal_id] = encode(proposal)
 
-    @gl.public.write
-    def activate(self, proposal_id: str, expected_report_hash: str) -> None:
-        state, proposal = self._current(proposal_id)
-        report = json.loads(self.reports.get(proposal_id, "{}"))
-        if (proposal["status"] not in ("COMPATIBLE", "RESTRICTIVE") or report.get("status") != proposal["status"]
-                or report.get("report_hash") != expected_report_hash
-                or report.get("proposal_id") != proposal_id
-                or report.get("baseline_hash") != state["policy_hash"]
-                or report.get("candidate_hash") != proposal["candidate_hash"]
-                or report.get("suite_hash") != state["suite_hash"]):
-            raise Exception("activation denied")
-        revision = state["revision"] + 1
-        state["revision"] = revision
-        state["active_policy"] = proposal["candidate"]
-        state["policy_hash"] = proposal["candidate_hash"]
-        key = proposal["policy_id"]
-        self.versions[key + ":" + str(revision)] = encode(
-            {"revision": revision, "policy": state["active_policy"], "policy_hash": state["policy_hash"],
-             "report_hash": expected_report_hash, "proposal_id": proposal_id})
-        self.policies[key] = encode(state)
-        proposal["status"] = "ACTIVATED"
-        self.proposals[proposal_id] = encode(proposal)
-
     @gl.public.view
     def get_protocol_version(self) -> str:
-        return "ruledelta-v1"
+        return "ruledelta-registry-v1"
